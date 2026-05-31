@@ -8,15 +8,57 @@ Claude-mem is a Claude Code plugin providing persistent memory across sessions. 
 
 **Hooks** - Entries in `plugin/hooks/hooks.json` dispatch to the unified worker (`plugin/scripts/worker-service.cjs`, built from `src/services/worker-service.ts` via `scripts/build-hooks.js`) through `bun-runner.js`, invoking subcommands like `context`, `session-init`, `observation`, `file-context`, and `summarize`. The Setup-phase `version-check.js` is the only standalone hook script.
 
-**Worker Service** (`src/services/worker-service.ts`) - Express API on the per-user worker port (default `37700 + (uid % 100)`, configurable via `CLAUDE_MEM_WORKER_PORT`), Bun-managed, handles AI processing asynchronously
+**Worker Service** (`src/services/worker.ts`, `src/services/worker-service.ts`) - Express API on the per-user worker port (default `37700 + (uid % 100)`, configurable via `CLAUDE_MEM_WORKER_PORT`), Bun-managed, handles AI processing asynchronously
+
+**Source Layout** (`src/`):
+
+```
+src/
+├── core/               # Core domain logic and adapters
+├── cli/                # CLI tooling (context-generator, hook-command, stdin-reader)
+├── services/           # Main service layer:
+│   ├── context/        # Context generation
+│   ├── domain/         # Domain models
+│   ├── hooks/          # Hook implementations
+│   ├── infrastructure/ # Infra abstractions
+│   ├── install/        # Installer logic
+│   ├── integrations/   # Third-party integrations
+│   ├── queue/          # Async job queue
+│   ├── server/         # HTTP server
+│   ├── smart-file-read/# Intelligent file reading
+│   ├── sqlite/         # SQLite persistence
+│   ├── sync/           # ChromaSync (vector embeddings)
+│   ├── transcripts/    # Transcript handling
+│   └── worker.ts       # Worker entrypoint
+├── shared/             # Shared utilities (SettingsDefaultsManager, etc.)
+├── storage/            # Storage abstractions
+├── supervisor/         # Process supervision
+├── types/              # TypeScript types
+├── ui/                 # Viewer UI (React, built to plugin/ui/viewer.html)
+└── utils/              # Utilities (tag-stripping, etc.)
+```
 
 **Database** (`src/services/sqlite/`) - SQLite3 at `~/.claude-mem/claude-mem.db`
 
-**Search Skill** (`plugin/skills/mem-search/SKILL.md`) - HTTP API for searching past work, auto-invoked when users ask about history
+**Skills** (`plugin/skills/`) - 15 skill packages; auto-invoked or slash-invoked:
 
-**Planning Skill** (`plugin/skills/make-plan/SKILL.md`) - Orchestrator instructions for creating phased implementation plans with documentation discovery
-
-**Execution Skill** (`plugin/skills/do/SKILL.md`) - Orchestrator instructions for executing phased plans using subagents
+| Skill | Purpose |
+|-------|---------|
+| `mem-search` | Search past sessions — auto-invoked on history questions |
+| `make-plan` | Create phased implementation plans with documentation discovery |
+| `do` | Execute phased plans using subagents |
+| `babysit` | Watch a PR and respond to CI failures or review comments |
+| `design-is` | Generate design system documentation |
+| `how-it-works` | Explain how a codebase works from first principles |
+| `knowledge-agent` | Persistent knowledge base agent |
+| `learn-codebase` | Deep codebase exploration and indexing |
+| `oh-my-issues` | GitHub issues triage and management |
+| `pathfinder` | Navigate large monorepos |
+| `smart-explore` | Intelligent file exploration |
+| `timeline-report` | Generate a timeline of past session work |
+| `version-bump` | Automated semantic version bumping |
+| `weekly-digests` | Generate weekly development digests |
+| `wowerpoint` | Generate PowerPoint-style presentations |
 
 **Chroma** (`src/services/sync/ChromaSync.ts`) - Vector embeddings for semantic search
 
@@ -30,8 +72,25 @@ Claude-mem is a Claude Code plugin providing persistent memory across sessions. 
 ## Build Commands
 
 ```bash
-npm run build-and-sync        # Build, sync to marketplace, restart worker
+npm run build-and-sync        # Build, sync to marketplace, restart worker (primary dev command)
+npm run build                 # Build TypeScript only
+npm run typecheck             # Type-check root + viewer
+npm run test                  # Run all tests
+npm run test:sqlite           # SQLite-specific tests
+npm run test:agents           # Agent tests
+npm run test:search           # Search tests
+npm run worker:start          # Start the background worker
+npm run worker:stop           # Stop the background worker
+npm run worker:restart        # Restart after code changes
+npm run worker:status         # Check worker health
+npm run worker:logs           # Tail worker logs
+npm run changelog:generate    # Auto-generate CHANGELOG (do not edit manually)
+npm run translate-readme      # Regenerate all i18n README files
+npm run strip-comments        # Remove inline comments from built output
+npm run release               # Full release flow (patch/minor/major variants available)
 ```
+
+**Tip:** For rapid iteration, `npm run worker:restart` after TypeScript changes — no need to re-run `build-and-sync` unless syncing to the marketplace.
 
 ## Configuration
 
