@@ -1,122 +1,297 @@
-# Claude-Mem: AI Development Instructions
+# CLAUDE.md — claude-mem
 
-Claude-mem is a Claude Code plugin providing persistent memory across sessions. It captures tool usage, compresses observations using the Claude Agent SDK, and injects relevant context into future sessions.
+This file provides guidance to AI assistants working in this repository.
+
+## Project Overview
+
+**claude-mem** is a persistent memory compression system built for Claude Code. It automatically captures tool usage observations, generates semantic summaries, and injects relevant context into future sessions — enabling Claude to maintain continuity of knowledge about projects across sessions.
+
+- **Version**: 13.3.0
+- **License**: Apache-2.0
+- **Node.js**: ≥ 20.0.0
+- **Bun**: ≥ 1.0.0 (primary runtime for worker service and hooks)
+- **Docs**: https://docs.claude-mem.ai
+
+## Tech Stack
+
+- **Language**: TypeScript (strict mode, ES2022 target, ESNext modules)
+- **Runtime**: Node.js ≥ 20 for the npm CLI; **Bun** ≥ 1.0 for the worker service, hook runner, and tests
+- **Build**: esbuild (via `scripts/build-hooks.js`); TypeScript compiler for type declarations
+- **Database**: SQLite3 (`~/.claude-mem/claude-mem.db`) with FTS5 full-text search
+- **Vector search**: Chroma (`~/.claude-mem/chroma/`) via `src/services/sync/ChromaSync.ts`
+- **HTTP server**: Express 5 (worker API on per-user port)
+- **UI**: React 19 (viewer built to `plugin/ui/viewer.html`)
+- **MCP**: `@modelcontextprotocol/sdk` for MCP search tools
+- **AI SDK**: `@anthropic-ai/claude-agent-sdk` for memory compression
+
+## Repository Structure
+
+```
+claude-mem/
+├── src/                        # TypeScript source (compiled to dist/)
+│   ├── adapters/               # External service adapters
+│   ├── bin/                    # Executable entry points
+│   ├── cli/                    # CLI command implementations
+│   ├── core/                   # Core memory/observation logic
+│   ├── hooks/                  # Hook handler implementations
+│   ├── integrations/           # Third-party integrations
+│   ├── npx-cli/                # npx claude-mem CLI (install/uninstall/search)
+│   ├── sdk/                    # Public SDK exports
+│   ├── server/                 # HTTP server setup
+│   ├── servers/                # MCP server implementations
+│   ├── services/               # Core services
+│   │   ├── sqlite/             # SQLite database layer
+│   │   ├── sync/               # ChromaSync vector embeddings
+│   │   └── worker-service.ts   # Main worker HTTP API (Express + Bun)
+│   ├── shared/                 # Shared utilities (SettingsDefaultsManager, etc.)
+│   ├── storage/                # Storage abstractions
+│   ├── supervisor/             # Worker lifecycle management
+│   ├── types/                  # TypeScript type definitions
+│   ├── ui/
+│   │   └── viewer/             # React viewer UI (separate tsconfig)
+│   └── utils/                  # Utilities (tag-stripping, etc.)
+├── plugin/                     # Built plugin (deployed to Claude Code marketplace)
+│   ├── hooks/hooks.json        # 6 lifecycle hook definitions
+│   ├── scripts/
+│   │   ├── worker-service.cjs  # Built worker (from worker-service.ts)
+│   │   └── bun-runner.js       # Hook dispatch shim
+│   ├── skills/
+│   │   ├── mem-search/         # SKILL.md: HTTP API for searching past work
+│   │   ├── make-plan/          # SKILL.md: Phased planning orchestrator
+│   │   └── do/                 # SKILL.md: Plan execution orchestrator
+│   ├── modes/                  # Workflow mode configs (code, code--zh, code--ja, etc.)
+│   └── ui/viewer.html          # Built React viewer
+├── tests/
+│   ├── sqlite/                 # SQLite layer tests
+│   ├── worker/
+│   │   ├── agents/             # Agent tests
+│   │   └── search/             # Search tests
+│   ├── context/                # Context injection tests
+│   ├── infrastructure/         # Infrastructure tests
+│   └── server/                 # Server tests
+├── scripts/                    # Build and maintenance scripts
+│   ├── build-hooks.js          # Builds worker-service.ts → plugin/scripts/
+│   ├── sync-marketplace.cjs    # Syncs plugin to ~/.claude/plugins/
+│   ├── sync-plugin-manifests.js
+│   ├── generate-changelog.js   # Auto-generates CHANGELOG.md (do not edit manually)
+│   ├── translate-readme/       # README translation scripts
+│   └── bug-report/             # Bug report generator CLI
+├── ragtime/                    # Apache-2.0 licensed sub-package (see ragtime/LICENSE)
+├── openclaw/                   # OpenClaw gateway integration
+├── cursor-hooks/               # Cursor IDE hook configs
+├── evals/                      # Evaluation scripts
+├── docker/                     # Docker support files
+├── docs/
+│   └── public/                 # MDX documentation source (Mintlify)
+├── install/                    # Installation helpers
+├── plans/                      # Implementation plans
+├── .claude/                    # Claude Code project settings
+├── .claude-plugin/             # Claude Code plugin manifest
+├── .agents/                    # Agent configs (includes plugin marketplace.json)
+├── .codex-plugin/              # Codex plugin config
+├── .windsurf/                  # Windsurf IDE config
+├── tsconfig.json               # Root TypeScript config (src/ → dist/)
+├── package.json                # npm package manifest
+├── docker-compose.yml          # Docker Compose for development
+└── CHANGELOG.md                # Auto-generated — do not edit manually
+```
 
 ## Architecture
 
-**6 Lifecycle Hooks**: Setup → SessionStart → UserPromptSubmit → PreToolUse (Read) → PostToolUse → Stop
+### 6 Lifecycle Hooks
 
-**Hooks** - Entries in `plugin/hooks/hooks.json` dispatch to the unified worker (`plugin/scripts/worker-service.cjs`, built from `src/services/worker-service.ts` via `scripts/build-hooks.js`) through `bun-runner.js`, invoking subcommands like `context`, `session-init`, `observation`, `file-context`, and `summarize`. The Setup-phase `version-check.js` is the only standalone hook script.
+Hook definitions live in `plugin/hooks/hooks.json`. They dispatch to the unified worker service (`plugin/scripts/worker-service.cjs`) through `bun-runner.js`:
 
-**Worker Service** (`src/services/worker-service.ts`) - Express API on the per-user worker port (default `37700 + (uid % 100)`, configurable via `CLAUDE_MEM_WORKER_PORT`), Bun-managed, handles AI processing asynchronously
+| Hook | Phase | Subcommand |
+|---|---|---|
+| Setup | Startup | version-check (standalone `version-check.js`) |
+| SessionStart | Session init | `session-init` |
+| UserPromptSubmit | Per prompt | `context` |
+| PreToolUse (Read) | Before file reads | `file-context` |
+| PostToolUse | After tool use | `observation` |
+| Stop | Session end | `summarize` |
 
-**Database** (`src/services/sqlite/`) - SQLite3 at `~/.claude-mem/claude-mem.db`
+### Worker Service
 
-**Search Skill** (`plugin/skills/mem-search/SKILL.md`) - HTTP API for searching past work, auto-invoked when users ask about history
+`src/services/worker-service.ts` — Express API on per-user port (default `37700 + (uid % 100)`, configurable via `CLAUDE_MEM_WORKER_PORT`). Managed by Bun. Handles AI processing asynchronously. Exposes 10+ REST endpoints including MCP search tools and the web viewer UI.
 
-**Planning Skill** (`plugin/skills/make-plan/SKILL.md`) - Orchestrator instructions for creating phased implementation plans with documentation discovery
+### Database
 
-**Execution Skill** (`plugin/skills/do/SKILL.md`) - Orchestrator instructions for executing phased plans using subagents
+SQLite3 at `~/.claude-mem/claude-mem.db` with FTS5 full-text search. Schema managed in `src/services/sqlite/`.
 
-**Chroma** (`src/services/sync/ChromaSync.ts`) - Vector embeddings for semantic search
+### Vector Search
 
-**Viewer UI** (`src/ui/viewer/`) - React interface served by the worker on its configured port (default `http://127.0.0.1:<worker-port>`), built to `plugin/ui/viewer.html`
+Chroma vector database at `~/.claude-mem/chroma/` via `src/services/sync/ChromaSync.ts`. Hybrid semantic + keyword search.
 
-## Privacy Tags
-- `<private>content</private>` - User-level privacy control (manual, prevents storage)
+### MCP Search Tools (3-Layer Workflow)
 
-**Implementation**: Tag stripping happens at hook layer (edge processing) before data reaches worker/database. See `src/utils/tag-stripping.ts` for shared utilities.
+Token-efficient workflow pattern:
+1. **`search`** — compact index (~50-100 tokens/result)
+2. **`timeline`** — chronological context around a result
+3. **`get_observations`** — full details for specific IDs (~500-1,000 tokens/result)
 
-## Build Commands
+### Privacy Tags
+
+`<private>content</private>` — User-level privacy control. Tag stripping happens at hook layer before data reaches worker/database. See `src/utils/tag-stripping.ts`.
+
+### Exit Code Strategy
+
+- **Exit 0**: Success or graceful shutdown
+- **Exit 1**: Non-blocking error (stderr shown to user, continues)
+- **Exit 2**: Blocking error (stderr fed to Claude for processing)
+
+Hook/worker errors exit with code 0 to prevent Windows Terminal tab accumulation.
+
+## Build and Development Commands
+
+### Primary Build
 
 ```bash
-npm run build-and-sync        # Build, sync to marketplace, restart worker
+npm run build-and-sync   # Build, sync to marketplace, restart worker (use this during development)
+npm run build            # Build only (sync-plugin-manifests + build-hooks)
+npm run sync-marketplace # Sync plugin to ~/.claude/plugins/marketplaces/thedotmack/
+```
+
+### Worker Management
+
+```bash
+npm run worker:start     # Start the worker service
+npm run worker:stop      # Stop the worker service
+npm run worker:restart   # Restart the worker service
+npm run worker:status    # Check worker status
+npm run worker:logs      # View today's logs (last 50 lines)
+npm run worker:tail      # Tail today's log file
+```
+
+### Type Checking
+
+```bash
+npm run typecheck        # Check both root src/ and viewer tsconfig
+npm run typecheck:root   # Check root src/ only
+npm run typecheck:viewer # Check src/ui/viewer/ only
+```
+
+### Release
+
+```bash
+npm run release:patch    # Patch release via np
+npm run release:minor    # Minor release via np
+npm run release:major    # Major release via np
+```
+
+### Utilities
+
+```bash
+npm run claude-md:regenerate  # Regenerate CLAUDE.md from source
+npm run claude-md:dry-run     # Dry run CLAUDE.md regeneration
+npm run strip-comments        # Strip comments from built files
+npm run bug-report            # Generate a structured bug report
+npm run changelog:generate    # Regenerate CHANGELOG.md (automated)
+```
+
+### README Translation
+
+```bash
+npm run translate:tier1  # Translate to zh, zh-tw, ja, pt-br, ko, es, de, fr
+npm run translate:tier2  # Translate to he, ar, ru, pl, cs, nl, tr, uk
+npm run translate:all    # All tiers in parallel
+```
+
+### Queue / PR Tooling
+
+```bash
+npm run queue             # Check pending queue
+npm run queue:process     # Process pending queue
+npm run pr:status         # Check PR babysit status
+```
+
+## Testing
+
+Tests use **Bun's test runner**:
+
+```bash
+npm test                  # Run all tests (bun test)
+npm run test:sqlite       # SQLite layer tests
+npm run test:agents       # Agent tests
+npm run test:search       # Search tests
+npm run test:context      # Context injection tests
+npm run test:infra        # Infrastructure tests
+npm run test:server       # Server tests
+```
+
+Test files live under `tests/` and are excluded from the TypeScript build (`tsconfig.json` excludes `tests/`).
+
+## Docker Setup
+
+Docker Compose is available for development:
+
+```bash
+docker-compose up         # Start all services
+```
+
+See `docker/` for Dockerfiles and `docker-compose.yml` in the repo root. E2E server beta tests can also run in Docker:
+
+```bash
+npm run e2e:server-beta:docker
 ```
 
 ## Configuration
 
-Settings are managed in `~/.claude-mem/settings.json`. The file is auto-created with defaults on first run.
+Settings are managed in `~/.claude-mem/settings.json` (auto-created with defaults on first run). Key settings:
 
-## Multi-account
+- AI model, worker port, data directory, log level, context injection behavior
+- `CLAUDE_MEM_MODE` — workflow mode (`code`, `code--zh`, `code--ja`, etc.)
+- `CLAUDE_MEM_DATA_DIR` — override the data directory (enables multi-profile isolation)
+- `CLAUDE_MEM_WORKER_PORT` — override the worker port
 
-Claude-mem supports running multiple isolated profiles on the same machine (e.g. work vs personal accounts) via environment variables. No CLI subcommand needed — set the env vars in the shell where you run Claude Code.
+See `src/shared/SettingsDefaultsManager.ts` for the canonical defaults.
 
-- **Switch profiles per shell:** Set `CLAUDE_MEM_DATA_DIR=<path>` and every claude-mem path (database, chroma, logs, settings.json, worker.pid, transcripts config) derives from it. Example:
+## Multi-Agent Configs Supported
 
-  ```bash
-  export CLAUDE_MEM_DATA_DIR="$HOME/.claude-mem-work"
-  ```
+claude-mem ships with configs for multiple agent platforms:
 
-- **Port collisions are auto-handled:** The default worker port is `37700 + (uid % 100)`, so two different OS users on the same box get different ports for free. If you want fixed ports per profile (e.g. you run two profiles as the same UID), set `CLAUDE_MEM_WORKER_PORT` too:
+| Config | Location | Platform |
+|---|---|---|
+| `.claude-plugin/` | Repo root + `plugin/` | Claude Code plugin system |
+| `.agents/plugins/marketplace.json` | Repo root | Claude Code agent marketplace |
+| `.codex-plugin/` | Repo root + `plugin/` | OpenAI Codex |
+| `.windsurf/` | Repo root | Windsurf IDE |
+| `cursor-hooks/` | Repo root | Cursor IDE |
+| `openclaw/` | Repo root | OpenClaw gateway |
 
-  ```bash
-  export CLAUDE_MEM_WORKER_PORT=37800
-  ```
+Installation for each IDE:
 
-- **All paths and ports derive from these two env vars.** Hooks, npx-cli (`install`/`uninstall`/`start`/`search`), the OpenCode plugin, the OpenClaw installer, and the timeline-report skill all honor them. The settings file itself lives at `$CLAUDE_MEM_DATA_DIR/settings.json`.
+```bash
+npx claude-mem install               # Claude Code
+npx claude-mem install --ide gemini-cli  # Gemini CLI
+npx claude-mem install --ide opencode    # OpenCode
+# Or via plugin marketplace inside Claude Code:
+/plugin marketplace add thedotmack/claude-mem
+/plugin install claude-mem
+```
 
-- See `src/shared/SettingsDefaultsManager.ts` for the canonical port/data-dir defaults and `plugin/skills/timeline-report/SKILL.md` for the shell snippet that resolves the port for arbitrary skills.
-
-## File Locations
+## File Locations at Runtime
 
 - **Source**: `<project-root>/src/`
 - **Built Plugin**: `<project-root>/plugin/`
 - **Installed Plugin**: `~/.claude/plugins/marketplaces/thedotmack/`
 - **Database**: `~/.claude-mem/claude-mem.db`
 - **Chroma**: `~/.claude-mem/chroma/`
+- **Settings**: `~/.claude-mem/settings.json`
+- **Logs**: `~/.claude-mem/logs/worker-YYYY-MM-DD.log`
+- **Worker PID**: `~/.claude-mem/worker.pid`
 
-## Exit Code Strategy
+## Important Notes
 
-Claude-mem hooks use specific exit codes per Claude Code's hook contract:
-
-- **Exit 0**: Success or graceful shutdown (Windows Terminal closes tabs)
-- **Exit 1**: Non-blocking error (stderr shown to user, continues)
-- **Exit 2**: Blocking error (stderr fed to Claude for processing)
-
-**Philosophy**: Worker/hook errors exit with code 0 to prevent Windows Terminal tab accumulation. The wrapper/plugin layer handles restart logic. ERROR-level logging is maintained for diagnostics.
+- **CHANGELOG.md is auto-generated** — never edit it manually; run `npm run changelog:generate`
+- **The built plugin in `plugin/`** is committed to the repo and distributed via npm. Always rebuild with `npm run build-and-sync` after source changes.
+- **Daily maintenance**: Run `npx npm-check-updates -u && npm install` to upgrade all dependencies (including major bumps), then `npm run build-and-sync` and verify tests pass. Commit updated `package.json` and `package-lock.json`.
+- **Pro features**: The architecture separates open-source core (this repo) from optional Pro features (external). All local worker HTTP API endpoints remain fully open.
+- **ragtime/**: Licensed under Apache-2.0 (same as root). See `ragtime/LICENSE`.
 
 ## Requirements
 
-- **Bun** (all platforms - auto-installed if missing)
-- **uv** (all platforms - auto-installed if missing, provides Python for Chroma)
-- Node.js
-
-## Documentation
-
-**Public Docs**: https://docs.claude-mem.ai (Mintlify)
-**Source**: `docs/public/` - MDX files, edit `docs.json` for navigation
-**Deploy**: Auto-deploys from GitHub on push to main
-
-## Pro Features Architecture
-
-Claude-mem is designed with a clean separation between open-source core functionality and optional Pro features.
-
-**Open-Source Core** (this repository):
-
-- All local worker HTTP API endpoints (per-user port — see Architecture above) remain fully open and accessible
-- Pro features are headless - no proprietary UI elements in this codebase
-- Pro integration points are minimal: settings for license keys, tunnel provisioning logic
-- The architecture ensures Pro features extend rather than replace core functionality
-
-**Pro Features** (coming soon, external):
-
-- Enhanced UI (Memory Stream) connects to the same local worker endpoints as the open viewer
-- Additional features like advanced filtering, timeline scrubbing, and search tools
-- Access gated by license validation, not by modifying core endpoints
-- Users without Pro licenses continue using the full open-source viewer UI without limitation
-
-This architecture preserves the open-source nature of the project while enabling sustainable development through optional paid features.
-
-## Important
-
-No need to edit the changelog ever, it's generated automatically.
-
-## Daily Maintenance
-
-Run a daily version check across all package manifests and upgrade every dependency to its latest version — including major version bumps. Staying on the latest is the goal; do not skip majors.
-
-- Check `package.json` (root) and all nested `package.json` files (e.g. `plugin/`, `openclaw/`) for outdated dependencies via `npm outdated`.
-- Upgrade every package to `latest` (use `npm install <pkg>@latest` for each, or `npx npm-check-updates -u && npm install`). Bump majors too.
-- Run `npm audit fix` to resolve advisories.
-- After upgrades, run `npm run build-and-sync` and verify the worker starts and tests pass. Fix any breakage caused by major bumps in the same change.
-- Commit the updated `package.json` and `package-lock.json` files.
+- **Bun** ≥ 1.0.0 (auto-installed if missing)
+- **Node.js** ≥ 20.0.0
+- **uv** (Python package manager for Chroma — auto-installed if missing)
+- **SQLite 3** (bundled)
